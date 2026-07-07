@@ -1,8 +1,13 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useEffect, useCallback, useRef } from "react";
 import { useParams } from "next/navigation";
 import { Noto_Serif_Khmer, Noto_Sans_Khmer } from "next/font/google";
+import { usePaymentCheckoutStore } from "@/store/pay/usePaymentCheckoutStore";
+import {
+  isFinalPaymentStatus,
+  getPaymentResultStatus,
+} from "@/helpers/paymentStatus";
 
 const notoSerifKhmer = Noto_Serif_Khmer({
   subsets: ["khmer"],
@@ -16,8 +21,17 @@ const notoSansKhmer = Noto_Sans_Khmer({
   variable: "--font-body",
 });
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL || "https://botcount.servicefixit.me";
+/**
+ * Bot username WITHOUT @
+ * Example in .env.local:
+ * NEXT_PUBLIC_BOT_USERNAME=your_bot_username
+ */
+const BOT_USERNAME = process.env.NEXT_PUBLIC_BOT_USERNAME || "";
+
+const SUPPORT_USERNAME =
+  process.env.NEXT_PUBLIC_SUPPORT_USERNAME || "Seng_Horng9";
+
+const SUPPORT_URL = `https://t.me/${SUPPORT_USERNAME}`;
 
 const STATUS_LABELS = {
   pending: { text: "កំពុងរង់ចាំការទូទាត់" },
@@ -28,11 +42,6 @@ const STATUS_LABELS = {
   error: { text: "មានបញ្ហាបច្ចេកទេស" },
 };
 
-function normalizeStatus(status) {
-  if (status === "paid") return "success";
-  return status || "pending";
-}
-
 function formatTime(totalSeconds) {
   const s = Math.max(0, Number(totalSeconds) || 0);
   const m = Math.floor(s / 60);
@@ -41,201 +50,137 @@ function formatTime(totalSeconds) {
   return `${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
 }
 
-function getRemainingSeconds(expiresAt) {
-  if (!expiresAt) return 900;
+/**
+ * Telegram deep link.
+ * It opens group picker and sends payload:
+ * /start sub-<subscription_id>
+ */
+function buildAddToGroupUrl(subscriptionId) {
+  if (!BOT_USERNAME) return null;
 
-  const expiresTime = new Date(expiresAt).getTime();
+  const payload = subscriptionId ? `sub-${subscriptionId}` : "true";
 
-  if (Number.isNaN(expiresTime)) {
-    return 900;
-  }
-
-  return Math.max(0, Math.floor((expiresTime - Date.now()) / 1000));
+  return `https://t.me/${BOT_USERNAME}?startgroup=${encodeURIComponent(
+    payload
+  )}`;
 }
 
 export default function PayPage() {
   const params = useParams();
   const paymentId = params?.id;
 
-  const [payment, setPayment] = useState(null);
-  const [status, setStatus] = useState("loading");
-  const [secondsLeft, setSecondsLeft] = useState(0);
-  const [errorMsg, setErrorMsg] = useState("");
-
   const pollRef = useRef(null);
   const tickRef = useRef(null);
 
-  const fetchPayment = useCallback(
-    async ({ ignore } = {}) => {
-      if (!paymentId) return;
+  const {
+    payment,
+    status,
+    secondsLeft,
+    errorMsg,
 
-      try {
-        const res = await fetch(
-          `${API_BASE}/api/v1/khqr/payment-checkout/${paymentId}`,
-          {
-            cache: "no-store",
-            headers: {
-              Accept: "application/json",
-              "ngrok-skip-browser-warning": "true",
-            },
-          }
-        );
+    fetchPayment,
+    checkPaymentStatus,
+    decreaseSecondsLeft,
+    setStatus,
+    setSecondsLeft,
+    resetPaymentCheckout,
+  } = usePaymentCheckoutStore();
 
-        if (!res.ok) {
-          throw new Error("not_found");
-        }
-
-        const json = await res.json();
-        const payload = json.data || json;
-
-        if (ignore?.()) return;
-
-        const fixedStatus = normalizeStatus(payload.status);
-
-        setPayment(payload);
-        setStatus(fixedStatus);
-
-        if (fixedStatus === "success") {
-          setSecondsLeft(0);
-          return;
-        }
-
-        const remaining = getRemainingSeconds(payload.expires_at);
-
-        setSecondsLeft(remaining);
-
-        if (fixedStatus === "pending" && remaining <= 0) {
-          setStatus("expired");
-        }
-      } catch (e) {
-        if (ignore?.()) return;
-
-        console.log("Fetch payment error:", e);
-
-        setStatus("error");
-        setErrorMsg("មិនអាចផ្ទុកព័ត៌មានទូទាត់បានទេ សូមព្យាយាមម្តងទៀត");
-      }
-    },
-    [paymentId]
-  );
-
-  const stopAllTimers = useCallback(() => {
+  const stopPolling = useCallback(() => {
     if (pollRef.current) {
-      clearInterval(pollRef.current);
+      clearTimeout(pollRef.current);
       pollRef.current = null;
     }
+  }, []);
 
+  
+  const stopCountdown = useCallback(() => {
     if (tickRef.current) {
       clearInterval(tickRef.current);
       tickRef.current = null;
     }
   }, []);
 
-  const checkStatus = useCallback(async () => {
-    if (!paymentId) return;
+  const stopAllTimers = useCallback(() => {
+    stopPolling();
+    stopCountdown();
+  }, [stopPolling, stopCountdown]);
 
-    try {
-      const res = await fetch(
-        `${API_BASE}/api/v1/khqr/payment-checkout/${paymentId}/check`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            "ngrok-skip-browser-warning": "true",
-          },
-          cache: "no-store",
-        }
-      );
-
-      const json = await res.json();
-
-      console.log("CHECK MD5 PAYMENT:", json);
-
-      const fixedStatus = normalizeStatus(json.status);
-
-      if (json.success === true && fixedStatus === "success") {
-        setStatus("success");
-
-        setPayment((prev) => ({
-          ...prev,
-          status: "success",
-          subscription_id: json.subscription_id,
-          bakong_data: json.data || null,
-        }));
-
-        setSecondsLeft(0);
-        stopAllTimers();
-
-        return;
-      }
-
-      if (json.status === "expired") {
-        setStatus("expired");
-        setSecondsLeft(0);
-        stopAllTimers();
-
-        return;
-      }
-
-      if (json.status === "failed") {
-        setStatus("failed");
-        stopAllTimers();
-
-        return;
-      }
-
-      /**
-       * Keep status pending while Bakong has not found payment yet.
-       */
-      if (json.success === false && json.status === "pending") {
-        setStatus("pending");
-      }
-    } catch (e) {
-      console.log("Check MD5 payment error:", e);
-    }
-  }, [paymentId, stopAllTimers]);
-
+  /**
+   * Initial load.
+   */
   useEffect(() => {
     if (!paymentId) return undefined;
-  
-    let ignore = false;
-  
+
+    resetPaymentCheckout?.();
+
     const loadTimer = setTimeout(() => {
-      fetchPayment({ ignore: () => ignore });
+      fetchPayment(paymentId);
     }, 100);
-  
+
     return () => {
-      ignore = true;
       clearTimeout(loadTimer);
+      stopAllTimers();
     };
-  }, [paymentId, fetchPayment]);
+  }, [paymentId, fetchPayment, resetPaymentCheckout, stopAllTimers]);
 
   /**
    * Real-time payment check.
-   * Calls Laravel every 3 seconds.
-   * Laravel checks Bakong by MD5 and activates subscription.
    */
-  useEffect(() => {
-    if (status !== "pending") return undefined;
-  
-    const firstCheckTimer = setTimeout(() => {
-      checkStatus();
-    }, 100);
-  
-    pollRef.current = setInterval(() => {
-      checkStatus();
-    }, 3000);
-  
-    return () => {
-      clearTimeout(firstCheckTimer);
-  
-      if (pollRef.current) {
-        clearInterval(pollRef.current);
-        pollRef.current = null;
+/**
+ * Real-time payment check.
+ */
+useEffect(() => {
+  if (status !== "pending") return undefined;
+
+  let pollCount = 0;
+
+  const doCheck = async () => {
+    const result = await checkPaymentStatus(paymentId);
+
+    if (result?.__paid === true) {
+      stopAllTimers();
+    }
+  };
+
+  const startPolling = () => {
+    if (pollRef.current) return;
+
+    const tick = async () => {
+      pollCount += 1;
+      await doCheck();
+
+      // fast for first ~30s (2s), then slower (4s)
+      const delay = pollCount < 15 ? 2000 : 4000;
+
+      if (usePaymentCheckoutStore.getState().status === "pending") {
+        pollRef.current = setTimeout(tick, delay);
       }
     };
-  }, [status, checkStatus]);
+
+    pollRef.current = setTimeout(tick, 2000);
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") {
+      doCheck();          // instant check when user returns from bank app
+      startPolling();
+    } else {
+      stopPolling();
+    }
+  };
+
+  const firstCheckTimer = setTimeout(doCheck, 100);
+
+  startPolling();
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
+  return () => {
+    clearTimeout(firstCheckTimer);
+    stopPolling();
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+}, [status, paymentId, checkPaymentStatus, stopPolling, stopAllTimers]);
 
   /**
    * QR countdown timer.
@@ -243,35 +188,38 @@ export default function PayPage() {
   useEffect(() => {
     if (status !== "pending") return undefined;
 
+    if (tickRef.current) {
+      clearInterval(tickRef.current);
+    }
+
     tickRef.current = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          setStatus("expired");
-
-          if (tickRef.current) {
-            clearInterval(tickRef.current);
-            tickRef.current = null;
-          }
-
-          if (pollRef.current) {
-            clearInterval(pollRef.current);
-            pollRef.current = null;
-          }
-
-          return 0;
-        }
-
-        return prev - 1;
-      });
+      decreaseSecondsLeft();
     }, 1000);
 
     return () => {
-      if (tickRef.current) {
-        clearInterval(tickRef.current);
-        tickRef.current = null;
-      }
+      stopCountdown();
     };
-  }, [status]);
+  }, [status, decreaseSecondsLeft, stopCountdown]);
+
+  /**
+   * Expire when countdown reaches zero.
+   */
+  useEffect(() => {
+    if (status === "pending" && secondsLeft <= 0) {
+      setStatus("expired");
+      setSecondsLeft(0);
+      stopAllTimers();
+    }
+  }, [status, secondsLeft, setStatus, setSecondsLeft, stopAllTimers]);
+
+  /**
+   * Stop every timer when page unmounts.
+   */
+  useEffect(() => {
+    return () => {
+      stopAllTimers();
+    };
+  }, [stopAllTimers]);
 
   if (status === "loading") {
     return (
@@ -296,7 +244,7 @@ export default function PayPage() {
           </p>
 
           <a
-            href="https://t.me/Seng_Horng9"
+            href={SUPPORT_URL}
             className="font-[family-name:var(--font-body)] inline-block text-sm text-white bg-[#0F2A4A] px-5 py-2.5 rounded-full"
           >
             ទំនាក់ទំនង Admin
@@ -323,6 +271,8 @@ export default function PayPage() {
 
   const qrImageUrl =
     payment.qr_image_url || payment.qr_image || payment.qr_image_base64 || null;
+
+  const addToGroupUrl = buildAddToGroupUrl(payment.subscription_id);
 
   return (
     <div
@@ -372,6 +322,26 @@ export default function PayPage() {
                 កញ្ចប់សេវារបស់អ្នកត្រូវបានបើកដំណើរការ
               </p>
 
+              {addToGroupUrl ? (
+                <>
+                  <a
+                    href={addToGroupUrl}
+                    className="font-[family-name:var(--font-body)] mt-5 inline-block w-full text-sm font-semibold text-white bg-[#0F2A4A] px-5 py-3 rounded-full"
+                  >
+                    ➕ បន្ថែម Bot ទៅក្នុងក្រុម
+                  </a>
+
+                  <p className="font-[family-name:var(--font-body)] text-[#0F2A4A]/50 text-xs mt-3">
+                    ចុចប៊ូតុងខាងលើ ដើម្បីភ្ជាប់ក្រុម Telegram
+                    របស់អ្នកជាមួយកញ្ចប់ដោយស្វ័យប្រវត្តិ
+                  </p>
+                </>
+              ) : (
+                <p className="font-[family-name:var(--font-body)] text-[#C24141]/70 text-xs mt-4">
+                  មិនទាន់បានកំណត់ NEXT_PUBLIC_BOT_USERNAME
+                </p>
+              )}
+
               {payment.subscription_id ? (
                 <p className="font-[family-name:var(--font-body)] text-[#0F2A4A]/40 text-xs mt-3 break-all">
                   Subscription: {payment.subscription_id}
@@ -401,7 +371,7 @@ export default function PayPage() {
               </p>
 
               <a
-                href="https://t.me/Seng_Horng9"
+                href={SUPPORT_URL}
                 className="font-[family-name:var(--font-body)] inline-block text-sm text-white bg-[#0F2A4A] px-5 py-2.5 rounded-full"
               >
                 ទំនាក់ទំនង Admin
@@ -429,7 +399,7 @@ export default function PayPage() {
               </p>
 
               <a
-                href="https://t.me/Seng_Horng9"
+                href={SUPPORT_URL}
                 className="font-[family-name:var(--font-body)] inline-block text-sm text-white bg-[#0F2A4A] px-5 py-2.5 rounded-full"
               >
                 ទំនាក់ទំនង Admin
@@ -492,7 +462,7 @@ export default function PayPage() {
           </span>
 
           <a
-            href="https://t.me/Seng_Horng9"
+            href={SUPPORT_URL}
             className="font-[family-name:var(--font-body)] text-[11px] text-[#0F2A4A]/50 underline underline-offset-2"
           >
             ជំនួយ
